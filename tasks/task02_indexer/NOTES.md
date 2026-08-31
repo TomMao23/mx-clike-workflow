@@ -1,6 +1,6 @@
 # Task02 Indexer — 优化笔记（压轴题，唯一有真实计算量的题）
 
-## 最终方案（solution.py v2，full 口径 ~4.63x，v1.8 为 4.42x）
+## 最终方案（solution.py v2.1，full 口径 ~4.73x；v2 为 4.63x，v1.8 为 4.42x）
 
 混合架构：torch mcBLAS 负责两个 GEMM 与打分 bmm（**由构造保证逐位一致**），
 自定义 cucc kernel 负责 RoPE 与"epilogue+topk"融合：
@@ -55,6 +55,27 @@ kernel 间隙 + python 提交 94µs）。
   只有 blk512→256、ballot 计数、smem bitonic、hmul2 四项是正收益。
 - 纯 smem bitonic 与 u64-shfl bitonic 打平（~77-83µs）；28 级排序网络是下限。
 - torch copy 实测带宽 ~1005GB/s（r+w）；本 kernel 因果读 891GB/s（216MB/242µs）。
+
+## v2.1（full 口径 ~4.73x，topk kernel 594→557µs）
+
+- phase1：32-bit u32 寻址 + 深度1双缓冲预取（h+1 的 6 个 load 与 h 计算重叠）。
+- phase2：位平面 ballot —— lane 本地计数 lc∈[0,12]，再按 lc 的 4 个 bit 各一次
+  ballot 加权求和；每轮 12 ballot → 4 ballot（c_gt 收尾同理）。
+- 结论性排雷（round20-29，探针在 scratch/）：
+  - **staticMaxWarps/PEU = 8 是架构硬顶**（空 kernel 也是 8；block 64/128/256 均同）。
+    v2 报告的 "ST 瓶颈 800/ST→11 warps" 是理论换算而非实测上限——**减寄存器无法
+    提升占用率**，此方向判死。`-resource-usage` 编译开关可直接读 MT/ST。
+  - phase 分解（早退消融，block128）：phase1=307 / phase2=107 / phase3=49 /
+    phase4+写回=91µs。纯读带宽 1166GB/s（437MB 连续），phase1 因果读仅
+    ~703GB/s——MLP 受限（8 warps×6 load×256B≈786KB 在飞 < 带宽×延迟所需 ~1.2MB），
+    但加深预取(uint2/深2/unroll4)皆因寄存器压力反而变慢。
+  - uint2 宽载需配套 quad 版 phase3：quad 内 eq 按 (lane,i) 字典序，
+    **eqBelow 必须逐 ballot 求和（Σpopc(be_i&lt)），OR 后 popc 会把同 lane 多个
+    eq 算一次 → 写入冲突 + 空洞槽（非确定性坏行）**。修复后逐位一致但无收益，判死。
+  - 每 warp 2 行交叠（R2）：735µs 负收益，判死。
+  - bmm 因果 N 分块：bit-一致性依赖 (M,N) 组合不可控，且小 N bmm 慢 3 倍
+    （3-chunk 1544µs vs 全量 669µs），判死。
+  - constexpr 模板化 shape 反而 +11 寄存器变慢；prefetch 深度2/unroll4 均负收益。
 
 ## 攻坚未果的方向（存档，避免重复踩坑）
 
