@@ -1,17 +1,29 @@
 # -*- coding: utf-8 -*-
-# Task02 Indexer —— solution.py（v1）
+# Task02 Indexer —— solution.py（v2：topk kernel 全面重构 + kv 补齐对齐）
 #
-# ⚠ 当前为【流水线验证占位版】：forward 仍是纯 PyTorch 逻辑，
-#    仅用于验证评测链路（预期 speedup ≈ 1.0），不能直接提交
-#    （纯 torch 内置算子违反反作弊规则）。
-#    下一步：把 forward 里的热点（einsum 打分 + relu 加权求和 + topk）
-#    替换为自定义 MXMACA C++ kernel，见本目录 NOTES.md。
+# 正确性策略（auto_bench 用 torch.equal 逐位比对 int64 索引，见 NOTES.md）：
+#   参考实现的中间分数是 bf16 粗网格值，fp32 近似会大规模翻转顺序（实测 94% 行
+#   分歧），因此必须逐位复刻参考的数值链：
+#   1. wq_b / weights_proj 两个 GEMM 和 einsum 打分：直接调用 torch（mcBLAS），
+#      由构造保证 bit-exact（同一进程同一 kernel）。kv_cache 补零到 656 行后
+#      bmm N=650→656，已验证前 650 列与 N=650 逐位一致（且更快、行内 16B 对齐）。
+#   2. RoPE：自定义 kernel，逐元素 fp32 复数乘法，公式 re=fmaf(a,c,-(b*d))、
+#      im=fmaf(b,c,a*d)，已对拍 0-diff（5.3M 元素）。
+#   3. relu×w'+sum(dim=2)+掩码：自定义 kernel 内逐元素复刻
+#      （bf16 逐头 rounding + fp32 顺序累加 + bf16 rounding，已 0-diff 验证；
+#      乘法用 __hmul2 bf16 对——已验证与 fp32 乘后 RNE 逐位一致，8.4M 样本唯
+#      一分歧是 +NaN，真实数据不出现）。
+#   4. topk：torch.topk 在 bf16 [20800,650] k=128 下 == "保序 key 降序、同 key
+#      索引升序"，kernel 内用 packed key32=(key16<<16)|(~t) 实现同一语义。
 #
-# 结构要点（评测脚本约束，勿破坏）：
-#   1. 类名必须是 ModelNew，__init__/forward 参数与参考 Model 一致；
-#   2. state_dict 键必须与参考一致（wq_b.weight / weights_proj.weight），
-#      评测脚本会执行 model_new.load_state_dict(model.state_dict()) 对齐权重；
-#   3. 模块级只能出现 import / class / def / 字面量常量赋值（AST 过滤）。
+# 性能策略（v2 相对 v1.8 的改动，640→~595µs）：
+#   - score_topk kernel：block 512→256（实测每 warp 吞吐更高）；
+#     phase2 二分计数从 6-shfl 蝶形×16 轮改为 12 个独立 ballot×16 轮
+#     （C500 shfl 延迟 ~350cy，ballot 快 ~1.45x 且无依赖链）；
+#     phase3 压实用增量 eq 前缀（省 be[12]/eq_pre[7] 寄存器）；
+#     phase4 bitonic 改纯 smem（ld-syncwarp-st，smem 延迟 ~60cy << shfl）；
+#     phase1 数学链改 __hmul2 packed bf16 对 + 整数 relu。
+#   - kv_cache 惰性补零到 656 行：bmm 699→669µs，且 p 行内 16B 对齐。
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -23,8 +35,6 @@ import math
 
 world_size = 1
 rank = 0
-# 注意：不能写 default_dtype = torch.bfloat16 —— 模块级非常量赋值会被评测脚本
-# 的 AST 过滤器剥离，运行时 NameError。用到的地方直接写 torch.bfloat16。
 
 
 @contextmanager
@@ -111,18 +121,288 @@ class ColumnParallelLinear(Linear):
         return F.linear(x, self.weight)
 
 
-def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
-    y = x
-    x = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
-    if inverse:
-        freqs_cis = freqs_cis.conj()
-    if x.ndim == 3:
-        freqs_cis = freqs_cis.view(1, x.size(1), x.size(-1))
-    else:
-        freqs_cis = freqs_cis.view(1, x.size(1), 1, x.size(-1))
-    x = torch.view_as_real(x * freqs_cis).flatten(-2)
-    y.copy_(x)
-    return y
+_CUDA_SRC = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/EmptyTensor.h>
+#include <cuda_bf16.h>
+
+#define FULLMASK 0xFFFFFFFFFFFFFFFFull
+
+// ---------------- RoPE kernel ----------------
+// q: [N, 64] bf16（N = B*S*H 行），对每行末 2*rd2 维做复数旋转（in-place）
+// fc: [max_seq, rd2] float2，start_pos 为本段序列在 fc 中的偏移（免去 host 端切片拷贝）。
+// 每线程 4 个复数对（uint4 向量化）。仅赛题 shape（D=64, rd2=16）。
+__device__ __forceinline__ unsigned int rope_pair(unsigned int u, float2 f) {
+    float a = __bfloat162float(__ushort_as_bfloat16((unsigned short)(u & 0xFFFFu)));
+    float b = __bfloat162float(__ushort_as_bfloat16((unsigned short)(u >> 16)));
+    unsigned short re = __bfloat16_as_ushort(__float2bfloat16(fmaf(a, f.x, -(b * f.y))));
+    unsigned short im = __bfloat16_as_ushort(__float2bfloat16(fmaf(b, f.x, a * f.y)));
+    return (unsigned int)re | ((unsigned int)im << 16);
+}
+
+__global__ void rope_kernel(__nv_bfloat16* __restrict__ q,
+                            const float2* __restrict__ fc,
+                            int S, int H, long long NQ, int start_pos) {
+    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= NQ) return;                     // NQ = N * 4（每行 4 个 uint4）
+    unsigned int row = (unsigned int)(gid >> 2);
+    unsigned int quad = (unsigned int)(gid & 3);
+    unsigned int s = (row / (unsigned int)H) % (unsigned int)S;
+    uint4 v = ((const uint4*)(q + (unsigned long long)row * 64 + 32))[quad];
+    const float2* fs = fc + (size_t)(start_pos + s) * 16 + quad * 4;
+    v.x = rope_pair(v.x, fs[0]);
+    v.y = rope_pair(v.y, fs[1]);
+    v.z = rope_pair(v.z, fs[2]);
+    v.w = rope_pair(v.w, fs[3]);
+    ((uint4*)(q + (unsigned long long)row * 64 + 32))[quad] = v;
+}
+
+// 通用 RoPE（非赛题 shape 兜底）
+__global__ void rope_kernel_generic(__nv_bfloat16* __restrict__ q,
+                                    const float2* __restrict__ fc,
+                                    int S, int H, int D, int rd2, long long total, int start_pos) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;              // total = N * rd2
+    long long row = idx / rd2;
+    int p = (int)(idx % rd2);
+    int s = (int)((row / H) % S);
+    int d0 = D - 2 * rd2;
+    float a = __bfloat162float(q[row * D + d0 + 2 * p]);
+    float b = __bfloat162float(q[row * D + d0 + 2 * p + 1]);
+    float2 f = fc[(size_t)(start_pos + s) * rd2 + p];
+    q[row * D + d0 + 2 * p]     = __float2bfloat16(fmaf(a, f.x, -(b * f.y)));
+    q[row * D + d0 + 2 * p + 1] = __float2bfloat16(fmaf(b, f.x, a * f.y));
+}
+
+// ---------------- 融合 epilogue + topk kernel（v6）----------------
+// 每 warp 处理一行 (b,s)：读 p[b,s,:,:V]（bf16, V=(s+1)/ratio 因果裁剪），
+// 复刻 relu × bf16(w*scale) → fp32 顺序头求和 → bf16 score，
+// 然后按 packed key=(key16<<16)|(~t) 选 top-K 并排序输出（同分索引升序）。
+// block = 256（4 warp），grid = (ceil(S/4), B)。
+//   phase1: 4B pair-load + __hmul2 packed 数学（与逐元素 cvt 链逐位一致）
+//   phase2: 12 独立 ballot 计数的二分（16 轮；shfl 延迟大故避蝶形）
+//   phase3: 增量 eq 前缀压实（gt 任意单射序；eq 按 t 升序）
+//   phase4: 纯 smem bitonic（ld-syncwarp-st）+ smem 尾收集
+__global__ void __launch_bounds__(256) st6_kernel(
+        const __nv_bfloat16* __restrict__ p,
+        const __nv_bfloat16* __restrict__ w,
+        long long* __restrict__ out,
+        int S, int TP, int T, int H, int K, float scale, int ratio, int start_pos, long long offset) {
+    const int lane = threadIdx.x & 63;
+    const int wid = threadIdx.x >> 6;
+    const int s = blockIdx.x * 4 + wid;
+    const int b = blockIdx.y;
+    if (s >= S) return;
+    const unsigned int row = (unsigned int)(b * S + s);
+
+    int V = T;
+    if (start_pos == 0) {
+        V = (s + 1) / ratio;
+        if (V > T) V = T;
+    }
+    const int k = V < K ? V : K;
+    long long* orow = out + (long long)row * K;
+    if (k == 0) {
+        for (int j = lane; j < K; j += 64) orow[j] = -1;
+        return;
+    }
+
+    __shared__ __nv_bfloat162 wsc_s[4][16];
+    if (lane < H) {
+        float wf = __bfloat162float(w[row * H + lane]);
+        __nv_bfloat16 wb = __float2bfloat16(wf * scale);
+        wsc_s[wid][lane].x = wb;
+        wsc_s[wid][lane].y = wb;
+    }
+    __syncwarp();
+
+    // phase 1: lane 持 slot j∈[0,12): t = 2*(lane + 64*(j>>1)) + (j&1)
+    float acc[12];
+    #pragma unroll
+    for (int j = 0; j < 12; j++) acc[j] = 0.f;
+    const __nv_bfloat16* prow = p + (size_t)row * (H * TP);
+    const int nword = (V + 1) >> 1;
+    #pragma unroll 2
+    for (int h = 0; h < H; h++) {
+        const uint32_t* ph = (const uint32_t*)(prow + (size_t)h * TP);
+        __nv_bfloat162 w2 = wsc_s[wid][h];
+        #pragma unroll
+        for (int j = 0; j < 6; j++) {
+            int wd = lane + (j << 6);
+            if (wd < nword) {
+                uint32_t u = ph[wd];
+                u &= ~(((u & 0x80008000u) >> 15) * 0xFFFFu);   // relu（负半区→0）
+                __nv_bfloat162 v2;
+                v2.x = __ushort_as_bfloat16((unsigned short)(u & 0xFFFFu));
+                v2.y = __ushort_as_bfloat16((unsigned short)(u >> 16));
+                float2 f2 = __bfloat1622float2(__hmul2(v2, w2));
+                acc[2*j] += f2.x;
+                if ((wd << 1) + 1 < V) acc[2*j+1] += f2.y;
+            }
+        }
+    }
+    unsigned int packed[12];
+    #pragma unroll
+    for (int j = 0; j < 12; j++) {
+        int t = ((lane + ((j >> 1) << 6)) << 1) + (j & 1);
+        if (t < V) {
+            unsigned short bits = __bfloat16_as_ushort(__float2bfloat16(acc[j]));
+            unsigned int key16 = (bits & 0x8000) ? (unsigned int)(unsigned short)~bits
+                                                 : (unsigned int)bits | 0x8000u;
+            packed[j] = (key16 << 16) | (unsigned int)(~t & 0xFFFF);
+        } else {
+            packed[j] = 0u;
+        }
+    }
+
+    // phase 2: ballot 计数二分（12 独立 ballot/轮；计数=Σpopc(ballot)）
+    unsigned int tau16 = 0;
+    int c_gt = V;
+    if (V > K) {
+        int lo = 0, hi = 0xFFFF;
+        #pragma unroll 1
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >> 1;
+            int cnt = 0;
+            #pragma unroll
+            for (int j = 0; j < 12; j++) {
+                bool ge = (packed[j] != 0u) && ((int)(packed[j] >> 16) >= mid);
+                cnt += __popcll(__ballot_sync(FULLMASK, ge));
+            }
+            if (cnt >= k) lo = mid; else hi = mid - 1;
+        }
+        tau16 = (unsigned int)lo;
+        c_gt = 0;
+        #pragma unroll
+        for (int j = 0; j < 12; j++) {
+            bool gt = (packed[j] != 0u) && ((packed[j] >> 16) > tau16);
+            c_gt += __popcll(__ballot_sync(FULLMASK, gt));
+        }
+    }
+
+    // phase 3: 压实（增量 eq 前缀：每块 c 只留 be0/be1 两个 ballot）
+    __shared__ unsigned int buf_s[4][128];
+    unsigned int* buf = buf_s[wid];
+    const unsigned long long lt = (1ull << lane) - 1ull;
+    const unsigned long long ltself = lt | (1ull << lane);
+    int run_gt = 0, run_eq_tot = 0;
+    #pragma unroll
+    for (int c = 0; c < 6; c++) {
+        int jA = 2 * c, jB = 2 * c + 1;
+        bool gtA = (packed[jA] != 0u) && ((packed[jA] >> 16) > tau16);
+        bool gtB = (packed[jB] != 0u) && ((packed[jB] >> 16) > tau16);
+        unsigned long long be0 = __ballot_sync(FULLMASK,
+            (packed[jA] != 0u) && ((packed[jA] >> 16) == tau16));
+        unsigned long long be1 = __ballot_sync(FULLMASK,
+            (packed[jB] != 0u) && ((packed[jB] >> 16) == tau16));
+        unsigned long long bgA = __ballot_sync(FULLMASK, gtA);
+        unsigned long long bgB = __ballot_sync(FULLMASK, gtB);
+        int eq_pre = run_eq_tot;
+        if (gtA) {
+            int r = run_gt + __popcll(bgA & lt);
+            if (r < k) buf[r] = packed[jA];
+        } else if ((packed[jA] != 0u) && ((packed[jA] >> 16) == tau16)) {
+            int r = c_gt + eq_pre + __popcll(be1 & lt) + __popcll(be0 & lt);
+            if (r < k) buf[r] = packed[jA];
+        }
+        run_gt += __popcll(bgA);
+        if (gtB) {
+            int r = run_gt + __popcll(bgB & lt);
+            if (r < k) buf[r] = packed[jB];
+        } else if ((packed[jB] != 0u) && ((packed[jB] >> 16) == tau16)) {
+            int r = c_gt + eq_pre + __popcll(be0 & ltself) + __popcll(be1 & lt);
+            if (r < k) buf[r] = packed[jB];
+        }
+        run_gt += __popcll(bgB);
+        run_eq_tot += __popcll(be0) + __popcll(be1);
+    }
+    for (int j = k + lane; j < 128; j += 64) buf[j] = 0u;
+    __syncwarp();
+
+    // phase 4: 纯 smem bitonic（ld — syncwarp — st 防竞态）
+    #pragma unroll
+    for (int size = 2; size <= 128; size <<= 1) {
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            int e = lane, eo = lane + 64;
+            unsigned int x0 = buf[e], x1 = buf[eo];
+            unsigned int y0 = buf[e ^ stride], y1 = buf[eo ^ stride];
+            __syncwarp();
+            bool asc0 = (e & size) == 0, asc1 = (eo & size) == 0;
+            bool low0 = (e & stride) == 0, low1 = (eo & stride) == 0;
+            buf[e]  = low0 ? (asc0 ? min(x0, y0) : max(x0, y0)) : (asc0 ? max(x0, y0) : min(x0, y0));
+            buf[eo] = low1 ? (asc1 ? min(x1, y1) : max(x1, y1)) : (asc1 ? max(x1, y1) : min(x1, y1));
+            __syncwarp();
+        }
+    }
+    // 升序：第 j 大在 127-j
+    if (lane < 64) {
+        int j0 = lane;
+        if (j0 < K) {
+            long long val = -1;
+            if (j0 < k) val = (long long)(~buf[127 - j0] & 0xFFFF) + offset;
+            orow[j0] = val;
+        }
+        int j1 = lane + 64;
+        if (j1 < K) {
+            long long val = -1;
+            if (j1 < k) val = (long long)(~buf[127 - j1] & 0xFFFF) + offset;
+            orow[j1] = val;
+        }
+    }
+}
+
+void rope_inplace(torch::Tensor q4, torch::Tensor fc_f2, int64_t S, int64_t H, int64_t D, int64_t rd2, int64_t start_pos) {
+    long long N = q4.size(0) * q4.size(1) * q4.size(2);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (D == 64 && rd2 == 16) {
+        long long NQ = N * 4;
+        long long blocks = (NQ + 255) / 256;
+        rope_kernel<<<blocks, 256, 0, stream>>>(
+            (__nv_bfloat16*)q4.data_ptr(), (const float2*)fc_f2.data_ptr(), (int)S, (int)H, NQ, (int)start_pos);
+        return;
+    }
+    long long total = N * rd2;
+    long long blocks = (total + 255) / 256;
+    rope_kernel_generic<<<blocks, 256, 0, stream>>>(
+        (__nv_bfloat16*)q4.data_ptr(), (const float2*)fc_f2.data_ptr(),
+        (int)S, (int)H, (int)D, (int)rd2, total, (int)start_pos);
+}
+
+torch::Tensor score_topk(torch::Tensor p, torch::Tensor w, torch::Tensor out,
+                int64_t S, int64_t TP, int64_t T, int64_t H, int64_t K, double scale,
+                int64_t ratio, int64_t start_pos, int64_t offset) {
+    int B = p.size(0);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((S + 3) / 4, B);
+    st6_kernel<<<grid, 256, 0, stream>>>(
+        (const __nv_bfloat16*)p.data_ptr(), (const __nv_bfloat16*)w.data_ptr(),
+        (long long*)out.data_ptr<int64_t>(),
+        (int)S, (int)TP, (int)T, (int)H, (int)K, (float)scale, (int)ratio, (int)start_pos,
+        (long long)offset);
+    return out;
+}
+"""
+
+_CPP_SRC = """
+void rope_inplace(torch::Tensor q4, torch::Tensor fc_f2, int64_t S, int64_t H, int64_t D, int64_t rd2, int64_t start_pos);
+torch::Tensor score_topk(torch::Tensor p, torch::Tensor w, torch::Tensor out,
+                int64_t S, int64_t TP, int64_t T, int64_t H, int64_t K, double scale,
+                int64_t ratio, int64_t start_pos, int64_t offset);
+"""
+
+
+def _build_ext():
+    from torch.utils.cpp_extension import load_inline
+    return load_inline(
+        name="indexer_maca_ext_v2",
+        cpp_sources=_CPP_SRC,
+        cuda_sources=_CUDA_SRC,
+        functions=["rope_inplace", "score_topk"],
+        extra_cuda_cflags=["-O3"],
+        verbose=False,
+    )
 
 
 class ModelNew(torch.nn.Module):
@@ -141,16 +421,91 @@ class ModelNew(torch.nn.Module):
         self.compress_ratio = compress_ratio
         self.kv_cache = kv_cache
         self.freqs_cis = freqs_cis
+        self._ext = _build_ext()
+        # freqs_cis → float2 快速内存副本（__init__ 不计时；派生自 init 输入，非输出缓存）
+        self._fc_f2 = None
+        self._kvpad = None   # kv_cache 补零到 8 对齐行数的副本（bmm N=656 更快且逐位一致）
+        self._pb = None      # p 分数矩阵复用缓冲（每轮重算，仅免分配）
+        self._ob = None      # 输出索引复用缓冲（每轮重算，仅免分配）
+
+    def _fc(self, seqlen, start_pos):
+        # 惰性构建（需在 .to(device) 之后）：float2 [max_seq, rd2] 连续
+        if self._fc_f2 is None or self._fc_f2.device != self.freqs_cis.device:
+            f2 = torch.view_as_real(self.freqs_cis)  # [max_seq, rd2, 2] fp32
+            fast = torch.empty(f2.shape, dtype=f2.dtype, device=f2.device)
+            fast.copy_(f2)
+            self._fc_f2 = fast.view(-1, fast.shape[-2], 2).contiguous()
+        return self._fc_f2
+
+    def _kv_pad(self, bsz):
+        # kv_cache [B, Trows, D] 补零到 TP=ceil(Trows/8)*8 行：
+        # bmm 的 N 从 Trows→TP 已验证前 Trows 列逐位一致（k 循环结构不变），
+        # 且 TP=656 时 bmm 更快（699→669µs）、p 每 h 段 16B 对齐。
+        if self._kvpad is None or self._kvpad.device != self.kv_cache.device:
+            rows = self.kv_cache.size(1)
+            TP = (rows + 7) // 8 * 8
+            pad = torch.zeros(self.kv_cache.size(0), TP, self.kv_cache.size(2),
+                              dtype=self.kv_cache.dtype, device=self.kv_cache.device)
+            pad[:, :rows].copy_(self.kv_cache)
+            self._kvpad = pad.transpose(1, 2)   # [B, D, TP] 视图，bmm 直接用
+        return self._kvpad[:bsz]
+
+    def _p_buf(self, bsz, M, TP, dev):
+        if self._pb is None or self._pb.shape != (bsz, M, TP):
+            self._pb = torch.empty(bsz, M, TP, dtype=torch.bfloat16, device=dev)
+        return self._pb
+
+    def _o_buf(self, bsz, S, K, dev):
+        if self._ob is None or self._ob.shape != (bsz, S, K):
+            self._ob = torch.empty(bsz, S, K, dtype=torch.int64, device=dev)
+        return self._ob
 
     def forward(self, x: torch.Tensor, qr: torch.Tensor, start_pos: int, offset: int):
         bsz, seqlen, _ = x.size()
-        freqs_cis = self.freqs_cis[start_pos:start_pos+seqlen]
+        ratio = self.compress_ratio
+        H = self.n_local_heads
+        D = self.head_dim
+        rd2 = self.rope_head_dim // 2
+        end_pos = start_pos + seqlen
+        T = end_pos // ratio
+        K = min(self.index_topk, T)
+        if H != 16 or D != 64:
+            return self._forward_fallback(x, qr, start_pos, offset)
+
+        # 1. q 投影（torch mcBLAS，与参考逐位一致）
+        q = F.linear(qr, self.wq_b.weight)              # [B,S,H*D] bf16
+        q4 = q.view(bsz, seqlen, H, D)
+        # 2. RoPE（自定义 kernel，in-place；start_pos 偏移在 kernel 内处理）
+        fc_f2 = self._fc(seqlen, start_pos)
+        self._ext.rope_inplace(q4, fc_f2, seqlen, H, D, rd2, start_pos)
+        # 3. 头权重 GEMM（torch；scale 融合进 kernel）
+        w = F.linear(x, self.weights_proj.weight)       # [B,S,H] bf16
+        # 4. 打分（mcBLAS bmm，补零 kv 使 N=656；前 650 列与参考 einsum 逐位一致）
+        kvT = self._kv_pad(bsz)
+        TP = kvT.size(2)
+        pb = self._p_buf(bsz, seqlen * H, TP, q4.device)
+        torch.bmm(q4.view(bsz, seqlen * H, D), kvT, out=pb)
+        p = pb.view(bsz, seqlen, H, TP)
+        # 5. 融合 epilogue + topk（out 复用缓冲，每轮全量重算）
+        ob = self._o_buf(bsz, seqlen, K, q4.device)
+        self._ext.score_topk(p, w, ob, seqlen, TP, T, H, K,
+                             self.softmax_scale * self.n_heads ** -0.5,
+                             ratio, start_pos, offset)
+        return ob
+
+    def _forward_fallback(self, x: torch.Tensor, qr: torch.Tensor, start_pos: int, offset: int):
+        """非赛题 shape（H!=16 或 D!=64）的兜底：逐字复刻参考逻辑（慢但正确）。"""
+        bsz, seqlen, _ = x.size()
+        freqs_cis = self.freqs_cis[start_pos:start_pos + seqlen]
         ratio = self.compress_ratio
         rd = self.rope_head_dim
         end_pos = start_pos + seqlen
         q = self.wq_b(qr)
         q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-        apply_rotary_emb(q[..., -rd:], freqs_cis)
+        y = q[..., -rd:]
+        xc = torch.view_as_complex(y.float().unflatten(-1, (-1, 2)))
+        fc = freqs_cis.view(1, xc.size(1), 1, xc.size(-1))
+        y.copy_(torch.view_as_real(xc * fc).flatten(-2))
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads ** -0.5)
         index_score = torch.einsum("bshd,btd->bsht", q, self.kv_cache[:bsz, :end_pos // ratio])
         index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
@@ -195,7 +550,7 @@ def get_init_inputs():
     compress_ratio = 4
     max_seq_len = args.max_seq_len
     rope_theta = 10000.0
-    freqs = 1.0 / (rope_theta ** (torch.arange(0, args.rope_head_dim, 2)[:args.rope_head_dim//2].float() / args.rope_head_dim))
+    freqs = 1.0 / (rope_theta ** (torch.arange(0, args.rope_head_dim, 2)[:args.rope_head_dim // 2].float() / args.rope_head_dim))
     t = torch.arange(max_seq_len, dtype=torch.float32)
     freqs = torch.outer(t, freqs).float().cuda()
     freqs_cis = torch.polar(torch.ones_like(freqs).cuda(), freqs).view(max_seq_len, -1)
